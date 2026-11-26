@@ -1,66 +1,27 @@
-$(document).ready(function() {
+document.addEventListener('DOMContentLoaded', function() {
 
-    /* Selected Cleanup */
-    $("#wrap_Inputfield_upgrade_cleanup #Inputfield_upgrade_cleanup_toggleAll").prop("checked", true);
+    /* "Toggle All" checkbox for the Export modules and Upgrade Cleanup lists */
+    ['selectedModules', 'upgradeCleanup'].forEach(function(name) {
 
-    $("#wrap_Inputfield_upgrade_cleanup #Inputfield_upgrade_cleanup_toggleAll").on('click', function () {
-        if ($("#wrap_Inputfield_upgrade_cleanup #Inputfield_upgrade_cleanup_toggleAll").is(':checked')) {
-            $("#wrap_Inputfield_upgrade_cleanup input[type=checkbox]").each(function () {
-                $(this).prop("checked", true);
-            });
+        var wrap = document.getElementById('wrap_Inputfield_' + name);
+        var toggleAll = document.getElementById('Inputfield_' + name + '_toggleAll');
+        if(!wrap || !toggleAll) return;
 
-        } else {
-            $("#wrap_Inputfield_upgrade_cleanup input[type=checkbox]").each(function () {
-                $(this).prop("checked", false);
-            });
-        }
+        toggleAll.checked = true;
+
+        wrap.addEventListener('click', function(e) {
+            var target = e.target;
+            if(!target.matches || !target.matches('input[type=checkbox]')) return;
+            if(target === toggleAll) {
+                wrap.querySelectorAll('input[type=checkbox]').forEach(function(checkbox) {
+                    checkbox.checked = toggleAll.checked;
+                });
+            }
+            else {
+                toggleAll.checked = false;
+            }
+        });
+
     });
-
-    $("#wrap_Inputfield_upgrade_cleanup input[type=checkbox]:not('#Inputfield_upgrade_cleanup_toggleAll')").on('click', function () {
-        $("#wrap_Inputfield_upgrade_cleanup #Inputfield_upgrade_cleanup_toggleAll").prop("checked", false);
-    });
-
-
-    /* Selected Export Modules */
-    $("#wrap_Inputfield_selectedModules #Inputfield_selectedModules_toggleAll").prop("checked", true);
-
-    $("#wrap_Inputfield_selectedModules #Inputfield_selectedModules_toggleAll").on('click', function () {
-        if ($("#wrap_Inputfield_selectedModules #Inputfield_selectedModules_toggleAll").is(':checked')) {
-            $("#wrap_Inputfield_selectedModules input[type=checkbox]").each(function () {
-                $(this).prop("checked", true);
-            });
-
-        } else {
-            $("#wrap_Inputfield_selectedModules input[type=checkbox]").each(function () {
-                $(this).prop("checked", false);
-            });
-        }
-    });
-
-    $("#wrap_Inputfield_selectedModules input[type=checkbox]:not('#Inputfield_selectedModules_toggleAll')").on('click', function () {
-        $("#wrap_Inputfield_selectedModules #Inputfield_selectedModules_toggleAll").prop("checked", false);
-    });
-
-
-    /* Selected Cleanup Modules */
-    $("#wrap_Inputfield_upgradeCleanup #Inputfield_upgradeCleanup_toggleAll").prop("checked", true);
-
-    $("#wrap_Inputfield_upgradeCleanup #Inputfield_upgradeCleanup_toggleAll").on('click', function () {
-        if ($("#wrap_Inputfield_upgradeCleanup #Inputfield_upgradeCleanup_toggleAll").is(':checked')) {
-            $("#wrap_Inputfield_upgradeCleanup input[type=checkbox]").each(function () {
-                $(this).prop("checked", true);
-            });
-
-        } else {
-            $("#wrap_Inputfield_upgradeCleanup input[type=checkbox]").each(function () {
-                $(this).prop("checked", false);
-            });
-        }
-    });
-
-    $("#wrap_Inputfield_upgradeCleanup input[type=checkbox]:not('#Inputfield_upgradeCleanup_toggleAll')").on('click', function () {
-        $("#wrap_Inputfield_upgradeCleanup #Inputfield_upgradeCleanup_toggleAll").prop("checked", false);
-    });
-
 
 });

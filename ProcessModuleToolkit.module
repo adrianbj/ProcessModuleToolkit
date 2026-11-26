@@ -24,9 +24,10 @@ class ProcessModuleToolkit extends Process implements Module {
     public static function getModuleInfo() {
         $settings = array(
             'title' => 'Module Toolkit',
-            'version' => '0.2.5',
+            'version' => '0.2.6',
             'summary' => 'Automated batch migration, installation and updating of modules and their config settings.',
             'author' => 'Adrian Jones',
+            'href' => 'https://github.com/adrianbj/ProcessModuleToolkit',
             'singular' => true,
             'icon' => 'plug',
             'page' => array(
@@ -65,7 +66,7 @@ class ProcessModuleToolkit extends Process implements Module {
         );
 
 
-        if((class_exists('\ProcessWire\WireDatabaseBackup') || class_exists('WireDatabaseBackup')) && file_exists(wire('config')->paths->assets.'moduletoolkitbackups/')) {
+        if((class_exists('\ProcessWire\WireDatabaseBackup') || class_exists('WireDatabaseBackup')) && self::hasBackups()) {
             $settings['nav'][] = array(
                 'url' => 'restore/',
                 'label' => 'Restore',
@@ -83,6 +84,7 @@ class ProcessModuleToolkit extends Process implements Module {
     protected $installedModuleClassNames = array();
     protected $installFailedModuleClassNames = array();
     protected $upgradedModuleClassNames = array();
+    protected $upgradeFailedModuleClassNames = array();
     protected $zipFilename = '';
     protected $uninstallableCategories = array(
         'language-pack',
@@ -96,7 +98,98 @@ class ProcessModuleToolkit extends Process implements Module {
      */
     public function init() {
         parent::init();
+        $this->migrateBackups(); // prior to v0.2.6 backups were stored in a web accessible location
         $this->addHookAfter('Page::render', $this, 'renderHook');
+    }
+
+
+    /**
+     * Path for temporary export and install files
+     *
+     * This is inside /site/assets/cache/ because ProcessWire's .htaccess blocks web access to that directory.
+     * These files contain module code and config settings, so they should not be web accessible.
+     *
+     * @return string
+     *
+     */
+    protected function tempPath() {
+        $path = $this->wire('config')->paths->cache . 'ModuleToolkit/';
+        if(!is_dir($path)) wireMkdir($path, true);
+        return $path;
+    }
+
+
+    /**
+     * Remove any temporary export and install files
+     *
+     */
+    protected function cleanTemp() {
+        $this->recursiveDelete($this->tempPath(), false);
+        // uploaded zip files are saved in this page's files directory, as are temporary files from versions prior to 0.2.6
+        $this->recursiveDelete($this->wire('page')->filesManager()->path(), false);
+    }
+
+
+    /**
+     * Path where backups are stored
+     *
+     * This is inside /site/assets/backups/ because ProcessWire's .htaccess blocks web access to that directory.
+     * Backups contain a full database dump, so they must never be stored somewhere that is web accessible.
+     *
+     * @return string
+     *
+     */
+    public static function getBackupsPath() {
+        return wire('config')->paths->assets . 'backups/moduletoolkit/';
+    }
+
+
+    /**
+     * Path where backups were stored prior to v0.2.6 (web accessible, so no longer used)
+     *
+     * @return string
+     *
+     */
+    public static function getOldBackupsPath() {
+        return wire('config')->paths->assets . 'moduletoolkitbackups/';
+    }
+
+
+    /**
+     * Are there any backups available to restore?
+     *
+     * @return bool
+     *
+     */
+    public static function hasBackups() {
+        return is_dir(self::getBackupsPath()) || is_dir(self::getOldBackupsPath());
+    }
+
+
+    /**
+     * Move any backups from the old web accessible location to the protected one
+     *
+     */
+    protected function migrateBackups() {
+
+        $oldPath = self::getOldBackupsPath();
+        if(!is_dir($oldPath)) return;
+
+        $newPath = self::getBackupsPath();
+        if(!is_dir($newPath)) wireMkdir($newPath, true);
+
+        if(is_dir($newPath)) {
+            foreach(new DirectoryIterator($oldPath) as $item) {
+                if($item->isDot()) continue;
+                if(file_exists($newPath . $item->getFilename())) continue;
+                @rename($item->getPathname(), $newPath . $item->getFilename());
+            }
+            @rmdir($oldPath);
+        }
+
+        if(is_dir($oldPath)) {
+            $this->error("Module Toolkit backups in $oldPath could not be moved to $newPath. They contain database dumps and are in a web accessible location, so please move or delete them manually.");
+        }
     }
 
 
@@ -229,7 +322,7 @@ class ProcessModuleToolkit extends Process implements Module {
         $f->addOption('export', 'Export');
         $f->addOption('upgrade', 'Upgrade');
         $f->addOption('cleanup', 'Upgrade Cleanup');
-        if((class_exists('\ProcessWire\WireDatabaseBackup') || class_exists('WireDatabaseBackup')) && file_exists($this->wire('config')->paths->assets.'moduletoolkitbackups/')) { // not present in older version of PW - prior to Aug 19, 2014 (approx 2.4.13)
+        if((class_exists('\ProcessWire\WireDatabaseBackup') || class_exists('WireDatabaseBackup')) && self::hasBackups()) { // not present in older version of PW - prior to Aug 19, 2014 (approx 2.4.13)
             $f->addOption('restore', 'Restore');
         }
         if($this->session->type) $f->attr('value', $this->session->type);
@@ -251,7 +344,7 @@ class ProcessModuleToolkit extends Process implements Module {
         $form->processInput($this->input->post);
         if(count($form->getErrors())) return false;
 
-        $this->recursiveDelete($this->wire('page')->filesManager()->path(), false); //cleanup anything left in the Toolkit assets/files directory from previous failed install
+        $this->cleanTemp(); //cleanup anything left over from a previous failed export or install
 
         $type = $form->get('type')->value;
 
@@ -273,7 +366,7 @@ class ProcessModuleToolkit extends Process implements Module {
      */
     protected function buildExportForm2() {
 
-        $this->recursiveDelete($this->wire('page')->filesManager()->path(), false); //cleanup anything left in the Toolkit assets/files directory from previous failed install
+        $this->cleanTemp(); //cleanup anything left over from a previous failed export or install
 
         if(method_exists($this->wire('modules'), 'resetCache')) {
             $this->wire('modules')->resetCache();
@@ -382,27 +475,33 @@ class ProcessModuleToolkit extends Process implements Module {
 
         $this->session->save_or_copy = $form->get('save_or_copy')->value;
         $selectedModules = $form->get('selectedModules')->value;
-        if($selectedModules[0] === 'toggleAll') unset($selectedModules[0]);
+        if(!is_array($selectedModules)) $selectedModules = array();
+        $selectedModules = array_values(array_diff($selectedModules, array('toggleAll')));
         $this->session->selectedModules = $selectedModules;
+
+        if(!count($selectedModules)) {
+            $this->error("No modules were selected to export.");
+            return $form->render();
+        }
 
 
         if($this->session->save_or_copy == 'copy_list') {
-            return '<p><textarea rows="10" style="width:95%">' . $this->modulesToText($this->session->selectedModules) . '</textarea></p><p>Copy this text and use the Install > Paste option to install these modules.</p><p><a href="../export/">Export more modules</a></p>';
+            return '<p><textarea rows="10" style="width:95%">' . $this->wire('sanitizer')->entities($this->modulesToText($this->session->selectedModules)) . '</textarea></p><p>Copy this text and use the Install > Paste option to install these modules.</p><p><a href="../export/">Export more modules</a></p>';
         }
         elseif($this->session->save_or_copy == 'copy_w_settings') {
-            return '<p><textarea rows="10" style="width:95%">' . $this->modulesToJSON($this->session->selectedModules, false) . '</textarea></p><p>Copy this text and use the Install > Paste option to install and configure these modules.</p><p><a href="../export/">Export more modules</a></p>';
+            return '<p><textarea rows="10" style="width:95%">' . $this->wire('sanitizer')->entities($this->modulesToJSON($this->session->selectedModules, false)) . '</textarea></p><p>Copy this text and use the Install > Paste option to install and configure these modules.</p><p><a href="../export/">Export more modules</a></p>';
         }
         else{
-            $this->session->jsonFilename = $this->wire('page')->filesManager()->path() . 'data.json';
+            $this->session->jsonFilename = $this->tempPath() . 'data.json';
 
             //write json file to assets folder and add it to the zip download
             file_put_contents($this->session->jsonFilename, $this->modulesToJSON($this->session->selectedModules, true));
             $allfiles = array($this->session->jsonFilename);
-            $this->create_zip($allfiles, $this->wire('page')->filesManager()->path().'modules.zip', 'json');
+            $this->create_zip($allfiles, $this->tempPath().'modules.zip', 'json');
             unlink($this->session->jsonFilename);
 
             //download the zip to the users
-            $zipFilename = $this->wire('page')->filesManager()->path().'modules.zip';
+            $zipFilename = $this->tempPath().'modules.zip';
             if (file_exists($zipFilename)) {
                 header('Content-Description: File Transfer');
                 header('Content-Type: application/zip');
@@ -411,10 +510,10 @@ class ProcessModuleToolkit extends Process implements Module {
                 header('Cache-Control: must-revalidate');
                 header('Pragma: public');
                 header('Content-Length: ' . filesize($zipFilename));
-                ob_clean();
-                flush();
+                while(ob_get_level()) ob_end_clean(); // discard any buffered output so it can't corrupt the zip file
                 readfile($zipFilename);
                 unlink($zipFilename);
+                exit; // prevent the admin page markup being appended to the zip file
             }
         }
     }
@@ -426,7 +525,7 @@ class ProcessModuleToolkit extends Process implements Module {
     protected function buildInstallForm2() {
 
         if(!$this->input->post->submit) {
-            $this->recursiveDelete($this->wire('page')->filesManager()->path(), false); //cleanup anything left in the Toolkit assets/files directory from previous failed install
+            $this->cleanTemp(); //cleanup anything left over from a previous failed export or install
         }
 
         if(method_exists($this->wire('modules'), 'resetCache')) {
@@ -505,7 +604,7 @@ class ProcessModuleToolkit extends Process implements Module {
      */
     protected function buildRestoreForm2() {
 
-        $this->recursiveDelete($this->wire('page')->filesManager()->path(), false); //cleanup anything left in the Toolkit assets/files directory from previous failed install
+        $this->cleanTemp(); //cleanup anything left over from a previous failed export or install
 
         if(method_exists($this->wire('modules'), 'resetCache')) {
             $this->wire('modules')->resetCache();
@@ -519,8 +618,16 @@ class ProcessModuleToolkit extends Process implements Module {
         $f->name = 'restore_directory';
         $f->label = 'Backup to Restore';
         $f->required = true;
-        foreach($iterator = new RecursiveDirectoryIterator($this->wire('config')->paths->assets.'moduletoolkitbackups/', RecursiveDirectoryIterator::SKIP_DOTS) as $item) {
+        $backupsPath = self::getBackupsPath();
+        if(!is_dir($backupsPath)) {
+            $f->description = "There are no backups available to restore.";
+            $form->add($f);
+            return $form;
+        }
+        foreach($iterator = new RecursiveDirectoryIterator($backupsPath, RecursiveDirectoryIterator::SKIP_DOTS) as $item) {
             if ($item->isDir()) {
+
+                if(substr($item->getFilename(), 0, 1) == '.') continue; // temporary directory left by an interrupted restore
 
                 if(strpos($iterator->getSubPathName(),'_') !== false) {
                     //convert dir name to friendly date / time format for restore select dropdown
@@ -600,6 +707,21 @@ class ProcessModuleToolkit extends Process implements Module {
 
 
     /**
+     * Render the install form again after a failed submission
+     *
+     */
+    protected function renderInstallForm(InputfieldForm $form) {
+        // the processed value of the upload field is a Pagefiles object that isn't connected to a field, which results in PHP warnings when rendered
+        $fresh = $this->buildInstallForm2();
+        foreach(array('modulesList', 'json_data') as $name) {
+            $from = $form->get($name);
+            if($from && $fresh->get($name)) $fresh->get($name)->attr('value', $from->attr('value'));
+        }
+        return $fresh->render();
+    }
+
+
+    /**
      * Process the "Install Step 2" form and upload the zip/json file
      *
      */
@@ -611,13 +733,21 @@ class ProcessModuleToolkit extends Process implements Module {
 
         if($this->input->post) {
             $this->session->installModules = $this->input->post->installModules ?: array();
-            $this->session->module_settings = $form->get('module_settings')->value;
+            if($this->input->post->installModules) {
+                // submission of the "Edit Modules to be Installed" form. The module_settings field in the form being processed here is
+                // skipped for zip installs because its showIf dependency isn't met, so get the value carried over in the hidden field
+                $this->session->module_settings = (int) $this->input->post->module_settings;
+            }
+            else {
+                $this->session->module_settings = $form->get('module_settings')->value;
+            }
             //$this->session->live_upgrade = $form->get('live_upgrade')->value;
             $this->session->create_backup = $form->get('create_backup')->value;
             if(isset($form->get('jsonFilename')->value)) $this->session->jsonFilename = $form->get('jsonFilename')->value;
         }
 
-        if($this->session->create_backup == 1) {
+        // for zip and JSON installs this is processed twice (the second time for the "Edit Modules to be Installed" form), so only backup the first time
+        if($this->session->create_backup == 1 && !$this->input->post->installModules) {
             $this->createBackup();
         }
 
@@ -630,6 +760,12 @@ class ProcessModuleToolkit extends Process implements Module {
 
             foreach(explode("\n", $this->input->post->modulesList) as $moduleName) {
                 $moduleName = trim($moduleName);
+                if($moduleName === '') continue;
+                if(strpos($moduleName, '//') !== false) {
+                    // URL to zip - just download it here. It is installed and reported from the $newModules list below
+                    if(strpos($moduleName, '.zip') === false || !$this->downloadAndInstall($moduleName, true)) $this->installFailedModuleClassNames[] = $moduleName;
+                    continue;
+                }
                 if(!$this->wire('modules')->isInstalled($moduleName)) {
                     $info = $this->wire('modules')->getModuleInfoVerbose($moduleName);
                     $requires = array();
@@ -639,7 +775,12 @@ class ProcessModuleToolkit extends Process implements Module {
                         if(!$this->wire('modules')->isInstalled($moduleName)) {
                             $this->downloadAndInstall($moduleName, true);
                         }
-                        $this->installedModuleClassNames[] = $moduleName;
+                        if($this->wire('modules')->isInstalled($moduleName)) {
+                            $this->installedModuleClassNames[] = $moduleName;
+                        }
+                        else {
+                            $this->installFailedModuleClassNames[] = $moduleName;
+                        }
                     }
                     else {
                         $this->installFailedModuleClassNames[] = $moduleName;
@@ -668,13 +809,16 @@ class ProcessModuleToolkit extends Process implements Module {
         //for submission of form either without Choose Modules to Install, or the first submission to get the modules from the JSON file
         if(!$this->input->post->installModules || $this->input->post->installModules == '') {
             if($form->get('zip_file')->value != '') {
-                $zipFile = $form->get('zip_file')->value;
-                $this->session->zipFile = $zipFile->first();
-                $this->session->zipFile->rename("data.zip");
-                $this->session->zipFilename = $this->session->zipFile->filename;
+                $zipFile = $form->get('zip_file')->value->first();
+                $zipFile->rename("data.zip");
+                $this->session->zipFilename = $zipFile->filename;
+            }
+            else {
+                // otherwise the filename of a previously installed zip would prevent a JSON install from working
+                $this->session->remove('zipFilename');
             }
 
-            $this->session->toolkitFilesDir = $this->wire('page')->filesManager()->path() . 'toolkitfiles';
+            $this->session->toolkitFilesDir = $this->tempPath() . 'toolkitfiles';
             $this->session->jsonFilename = $this->session->toolkitFilesDir . '/data.json';
             if($form->get('json_data')->value != '') {
                 $this->session->jsonData = $form->get('json_data')->value;
@@ -700,8 +844,7 @@ class ProcessModuleToolkit extends Process implements Module {
                     if(file_exists($srcDir) && !is_writable($destDir)) {
                         if($this->session->toolkitFilesDir && file_exists($this->session->toolkitFilesDir)) $this->recursiveDelete($this->session->toolkitFilesDir);
                         $this->error("The modules directory is not writeable. Please change permissions and try again.");
-                        $form->get('zip_file')->value = '';
-                        return $form->render();
+                        return $this->renderInstallForm($form);
                     }
 
                     //move module files into the modules directory
@@ -743,7 +886,7 @@ class ProcessModuleToolkit extends Process implements Module {
             else{
                 $this->error("Missing required ZIP or JSON Source");
                 if($this->session->toolkitFilesDir && file_exists($this->session->toolkitFilesDir)) $this->recursiveDelete($this->session->toolkitFilesDir);
-                return $form->render();
+                return $this->renderInstallForm($form);
             }
 
             //populate $fp with data from json file written to the server
@@ -755,7 +898,7 @@ class ProcessModuleToolkit extends Process implements Module {
                 $this->error("Missing required ZIP or JSON Source");
                 if($this->session->toolkitFilesDir && file_exists($this->session->toolkitFilesDir)) $this->recursiveDelete($this->session->toolkitFilesDir);
                 //$this->session->redirect('./'.$this->session->type);
-                return $form->render();
+                return $this->renderInstallForm($form);
             }
 
             //populate $data with json string of all the content to be created
@@ -767,6 +910,12 @@ class ProcessModuleToolkit extends Process implements Module {
             $data = json_decode($fp);
         }
 
+
+        if(!is_object($data) || empty($data->modules)) {
+            $this->error("The supplied JSON is not valid Module Toolkit export data.");
+            if($this->session->toolkitFilesDir && file_exists($this->session->toolkitFilesDir)) $this->recursiveDelete($this->session->toolkitFilesDir);
+            return $this->renderInstallForm($form);
+        }
 
         //if not provided yet, display form to allow user to determine which modules get installed
         if(!$this->input->post->installModules || $this->input->post->installModules == '') {
@@ -789,10 +938,15 @@ class ProcessModuleToolkit extends Process implements Module {
                                 $this->downloadAndInstall($moduleName, true); // if only json need to download and install before saving config settings
                             }
                         }
-                        if($this->session->module_settings == 1) $this->wire('modules')->saveModuleConfigData($moduleName, $this->objectToArray($data_details));
+                        if($this->session->module_settings == 1 && $this->wire('modules')->isInstalled($moduleName)) $this->wire('modules')->saveModuleConfigData($moduleName, $this->objectToArray($data_details));
                         //if(!$this->session->jsonData && $this->session->live_upgrade == 1) $this->downloadAndInstall($moduleName, true);
                     //}
-                    $this->installedModuleClassNames[] = $moduleName;
+                    if($this->wire('modules')->isInstalled($moduleName)) {
+                        $this->installedModuleClassNames[] = $moduleName;
+                    }
+                    else {
+                        $this->installFailedModuleClassNames[] = $moduleName;
+                    }
                 }
             }
         }
@@ -818,21 +972,33 @@ class ProcessModuleToolkit extends Process implements Module {
 
         $form->processInput($this->input->post);
 
-        if(count($form->getErrors())) return false;
+        if(count($form->getErrors())) return $form->render();
 
-        if($this->input->post) {
-            $this->session->create_backup = $form->get('create_backup')->value;
-            $this->session->upgrade_modules = $this->input->post->upgrade_modules ?: '';
+        // the field's processed value only contains options that are in the list of upgradable modules
+        $upgradeModules = $form->get('upgrade_modules')->value;
+        if(!is_array($upgradeModules)) $upgradeModules = array();
+
+        if(!count($upgradeModules)) {
+            $this->error("No modules were selected to upgrade.");
+            return $form->render();
         }
+
+        $createBackup = $form->get('create_backup');
+        $this->session->create_backup = $createBackup ? $createBackup->value : '';
+        $this->session->upgrade_modules = $upgradeModules;
 
         if($this->session->create_backup == 1) {
             $this->createBackup();
         }
 
         foreach($this->wire('modules') as $module) {
-            if(is_array($this->session->upgrade_modules) && !in_array($module->className(), $this->session->upgrade_modules)) continue; //if not in the list of selected modules to be installed then skip
-            $this->downloadAndInstall($module->className(), true);
-            $this->upgradedModuleClassNames[] = $module->className();
+            if(!in_array($module->className(), $upgradeModules)) continue; //if not in the list of selected modules to be upgraded then skip
+            if($this->downloadAndInstall($module->className(), true)) {
+                $this->upgradedModuleClassNames[] = $module->className();
+            }
+            else {
+                $this->upgradeFailedModuleClassNames[] = $module->className();
+            }
         }
 
         if(method_exists($this->wire('modules'), 'resetCache')) {
@@ -852,11 +1018,11 @@ class ProcessModuleToolkit extends Process implements Module {
 
         $form->processInput($this->input->post);
 
-        if(count($form->getErrors())) return false;
+        if(count($form->getErrors())) return $form->render();
 
-        if($this->input->post) {
-            $this->session->upgradeCleanup = $this->input->post->upgradeCleanup ?: '';
-        }
+        // the field's processed value only contains paths that are options in the cleanup list, so arbitrary posted paths can't be deleted
+        $upgradeCleanup = $form->get('upgradeCleanup')->value;
+        $this->session->upgradeCleanup = is_array($upgradeCleanup) && count($upgradeCleanup) ? $upgradeCleanup : '';
 
         if(is_array($this->session->upgradeCleanup)) {
             foreach($this->session->upgradeCleanup as $item) {
@@ -885,7 +1051,7 @@ class ProcessModuleToolkit extends Process implements Module {
         }
 
         if (is_array($d)) {
-            return array_map($this->objectToArray, $d);
+            return array_map(array($this, 'objectToArray'), $d);
         }
         else {
             // Return array
@@ -900,24 +1066,71 @@ class ProcessModuleToolkit extends Process implements Module {
      */
     protected function processRestoreForm2(InputfieldForm $form) {
 
-        $backup = new WireDatabaseBackup($this->wire('config')->paths->assets.'moduletoolkitbackups/' . $this->input->post->restore_directory . '/');
+        $form->processInput($this->input->post);
+        if(count($form->getErrors())) return $form->render();
+
+        // the field's processed value can only be one of the existing backup directories
+        $restoreDirectory = $form->get('restore_directory')->value;
+        $restorePath = self::getBackupsPath() . $restoreDirectory . '/';
+
+        if(!$restoreDirectory || !is_dir($restorePath) || !file_exists($restorePath . 'moduletoolkitbackup.sql')) {
+            $this->error("Sorry, the selected backup could not be found, so nothing was restored.");
+            return $form->render();
+        }
+
+        $this->session->restore_directory = $restoreDirectory;
+
+        // Build a complete copy of the backed up modules directory before changing anything,
+        // so that a failure here can never leave the site with a partially deleted modules directory
+        $modulesPath = rtrim($this->wire('config')->paths->siteModules, '/');
+        $stamp = date('YmdHis');
+        $newPath = self::getBackupsPath() . ".restore-new-$stamp";
+        $oldPath = self::getBackupsPath() . ".restore-old-$stamp";
+
+        if(!wireCopy($restorePath, $newPath . '/', true) || !is_dir($newPath)) {
+            if(is_dir($newPath)) $this->recursiveDelete($newPath);
+            $this->error("Sorry, the modules directory backup could not be copied, so nothing was restored.");
+            return $form->render();
+        }
+        if(file_exists("$newPath/moduletoolkitbackup.sql")) unlink("$newPath/moduletoolkitbackup.sql");
+
+        $backup = new WireDatabaseBackup($restorePath);
         $backup->setDatabase($this->database);
         $backup->setDatabaseConfig($this->wire('config'));
 
-        $success = $backup->restore($this->wire('config')->paths->assets.'moduletoolkitbackups/' . $this->input->post->restore_directory . '/moduletoolkitbackup.sql');
-        if($success) $this->message("Database successfully restored.");
-        else $this->error("Sorry, there was a problem and the database could not be restored.");
-
-        $this->recursiveDelete($this->wire('config')->paths->siteModules, false); //clean up modules folder so it will only contain those files from the backup
-
-        if(wireCopy($this->wire('config')->paths->assets.'moduletoolkitbackups/' . $this->input->post->restore_directory . '/', $this->wire('config')->paths->siteModules, true)) {
-            $this->message("Modules directory successfully restored.");
+        $success = $backup->restore($restorePath . 'moduletoolkitbackup.sql');
+        if($success) {
+            $this->message("Database successfully restored.");
         }
-        else{
-            $this->error("Sorry, there was a problem and the modules directory could not be restored.");
+        else {
+            $this->recursiveDelete($newPath);
+            $this->error("Sorry, there was a problem and the database could not be restored. The modules directory was not changed.");
+            return $form->render();
         }
 
-        unlink($this->wire('config')->paths->siteModules . 'moduletoolkitbackup.sql');
+        // swap the restored copy in place of the current modules directory
+        if(!@rename($modulesPath, $oldPath)) {
+            $this->recursiveDelete($newPath);
+            $this->error("The database was restored, but the modules directory could not be replaced (check file permissions), so it was not restored.");
+            return;
+        }
+        if(!@rename($newPath, $modulesPath)) {
+            @rename($oldPath, $modulesPath); // put the current modules directory back
+            $this->recursiveDelete($newPath);
+            $this->error("The database was restored, but there was a problem and the modules directory could not be restored.");
+            return;
+        }
+
+        // modules that are symlinked into the modules directory stay as symlinks, rather than being replaced by the backed up copy of their files
+        foreach(new DirectoryIterator($oldPath) as $item) {
+            if($item->isDot() || !$item->isLink()) continue;
+            $restored = $modulesPath . '/' . $item->getFilename();
+            if(is_dir($restored) && !is_link($restored)) $this->recursiveDelete($restored);
+            if(!file_exists($restored) && !is_link($restored)) @rename($item->getPathname(), $restored);
+        }
+
+        $this->recursiveDelete($oldPath);
+        $this->message("Modules directory successfully restored.");
 
     }
 
@@ -929,7 +1142,7 @@ class ProcessModuleToolkit extends Process implements Module {
      */
     protected function buildUpgradeForm2() {
 
-        $this->recursiveDelete($this->wire('page')->filesManager()->path(), false); //cleanup anything left in the Toolkit assets/files directory from previous failed install
+        $this->cleanTemp(); //cleanup anything left over from a previous failed export or install
 
         if(method_exists($this->wire('modules'), 'resetCache')) {
             $this->wire('modules')->resetCache();
@@ -955,12 +1168,19 @@ class ProcessModuleToolkit extends Process implements Module {
 
 
         $items = $this->getVersions();
+        $i=0;
+        $manualUpgrades = array();
         if(count($items)) {
-            $i=0;
             foreach($items as $name => $item) {
                 if(empty($item['remote'])) continue; // not in directory
                 if($name == 'ProcessWire dev' || $name == 'ProcessWire master') continue;
                 if($item['new'] <= 0) continue;
+                if(!empty($item['manual'])) {
+                    // no download URL in the modules directory (eg commercial modules), so it can't be upgraded automatically
+                    $label = $item['title'] . ' ('.$name.') - Installed: ' . $item['local'] . ', Remote: ' . $item['remote'];
+                    $manualUpgrades[] = !empty($item['url']) && preg_match('#^https?://[^\s()\[\]]+$#i', $item['url']) ? '[' . $label . '](' . $item['url'] . ')' : $label;
+                    continue;
+                }
                 $f->addOption($name, $item['title'] . ' ('.$name.') - Installed: ' . $item['local'] . ', Remote: ' . $item['remote']);
                 $f->attr('value', $name);
                 $i++;
@@ -972,7 +1192,11 @@ class ProcessModuleToolkit extends Process implements Module {
             $f->notes = "All the selected modules will be upgraded in one step. Please be sure this is what you want to do before clicking the Upgrade button below.";
         }
         else {
-            $f->description = "There are no modules that have upgrades available.";
+            $f->description = count($manualUpgrades) ? "There are no modules that can be upgraded automatically." : "There are no modules that have upgrades available.";
+        }
+
+        if(count($manualUpgrades)) {
+            $f->notes = ($f->notes ? $f->notes . "\n\n" : '') . "These modules have upgrades available, but have no download URL in the modules directory (eg commercial modules), so they need to be upgraded manually:\n" . implode("\n", $manualUpgrades);
         }
 
         $form->add($f);
@@ -990,7 +1214,7 @@ class ProcessModuleToolkit extends Process implements Module {
      */
     protected function buildCleanupForm2() {
 
-        $this->recursiveDelete($this->wire('page')->filesManager()->path(), false); //cleanup anything left in the Toolkit assets/files directory from previous failed install
+        $this->cleanTemp(); //cleanup anything left over from a previous failed export or install
 
         if(method_exists($this->wire('modules'), 'resetCache')) {
             $this->wire('modules')->resetCache();
@@ -1011,6 +1235,7 @@ class ProcessModuleToolkit extends Process implements Module {
         foreach($iterator = new DirectoryIterator($this->wire('config')->paths->siteModules) as $item) {
             if($item->isDot() || !$item->isDir()) continue;
             if(substr($item->getFilename(), 0, 1) !== '.') continue;
+            if(in_array($item->getFilename(), array('.git', '.github', '.svn', '.hg', '.idea', '.vscode'))) continue; // not module backups
             $f->addOption($item->getPathname(), $item->getFilename());
             $f->attr('value', $item->getPathname());
             $i++;
@@ -1022,9 +1247,7 @@ class ProcessModuleToolkit extends Process implements Module {
             if($item->isDot()) continue;
 
             // only include specific files and folders
-            if(strpos($item->getFilename(), 'index-') === false &&
-               strpos($item->getFilename(), 'htaccess-') === false &&
-               strpos($item->getFilename(), 'wire-') === false)continue;
+            if(!preg_match('/^\.?(index|htaccess|wire)-/', $item->getFilename())) continue;
 
             $f->addOption($item->getPathname(), $item->getFilename());
             $f->attr('value', $item->getPathname());
@@ -1065,10 +1288,14 @@ class ProcessModuleToolkit extends Process implements Module {
                 $modules_array[] = $item;
                 $moduleInfo = $this->wire('modules')->getModuleInfoVerbose($item);
 
-                $modulePath = str_replace($this->wire('config')->paths->siteModules, '', $moduleInfo['file']);
+                // only files of modules in /site/modules/ are exported. Others (eg core modules) are settings only
+                $siteModulesPath = $this->wire('config')->paths->siteModules;
+                if(strpos($moduleInfo['file'], $siteModulesPath) !== 0) continue;
+
+                $modulePath = substr($moduleInfo['file'], strlen($siteModulesPath));
                 $moduleRoot = strpos($modulePath,'/') !== false ? strstr($modulePath, '/', true) : $moduleInfo['file'];
 
-                $this->moduleFiles[] = $moduleRoot;
+                if($moduleRoot !== '' && !in_array($moduleRoot, $this->moduleFiles)) $this->moduleFiles[] = $moduleRoot;
             }
 
             $i++;
@@ -1081,10 +1308,13 @@ class ProcessModuleToolkit extends Process implements Module {
             $i=0;
             foreach($this->moduleFiles as $modulepath) {
                 if(is_dir($this->wire('config')->paths->siteModules . $modulepath)) {
-                    $dir = new DirectoryIterator($this->wire('config')->paths->siteModules . $modulepath);
+                    // include all files in the module's directory, including those in subdirectories
+                    $dir = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($this->wire('config')->paths->siteModules . $modulepath, FilesystemIterator::SKIP_DOTS));
                     foreach($dir as $file) {
-                        if($file->isDir() || $file->isDot()) continue;
-                        $allfiles[$i]['newpath'] = $modulepath . '/' . $file->getBasename();
+                        if($file->isDir()) continue;
+                        $subPath = str_replace('\\', '/', $dir->getSubPathname());
+                        if(preg_match('#(^|/)\.(git|svn|hg)/#', $subPath)) continue; // skip version control directories
+                        $allfiles[$i]['newpath'] = $modulepath . '/' . $subPath;
                         $allfiles[$i]['currentpath'] = $file->getPathname();
                         $i++;
                     }
@@ -1096,7 +1326,7 @@ class ProcessModuleToolkit extends Process implements Module {
                 }
             }
 
-            $this->create_zip($allfiles, $this->wire('page')->filesManager()->path().'modules.zip', 'files');
+            $this->create_zip($allfiles, $this->tempPath().'modules.zip', 'files');
 
         }
 
@@ -1138,6 +1368,8 @@ class ProcessModuleToolkit extends Process implements Module {
      */
     protected function processInstallForm2Markup() {
         $out = '';
+        // downloadAndInstall() records a successful download as installed, so the failed list wins if the install itself then failed
+        $this->installedModuleClassNames = array_diff($this->installedModuleClassNames, $this->installFailedModuleClassNames);
         if(count($this->installedModuleClassNames)>0) {
             $out .= "<p><strong>The following modules were successfully installed:</strong></p><p>";
             foreach(array_unique($this->installedModuleClassNames) as $moduleClassName) {
@@ -1151,7 +1383,7 @@ class ProcessModuleToolkit extends Process implements Module {
         if(count($this->installFailedModuleClassNames)>0) {
             $out .= "<p><strong>The following modules failed to install:</strong></p>";
             foreach(array_unique($this->installFailedModuleClassNames) as $moduleClassName) {
-                $out .= $moduleClassName .'<br />';
+                $out .= $this->wire('sanitizer')->entities($moduleClassName) .'<br />';
             }
         }
 
@@ -1168,11 +1400,22 @@ class ProcessModuleToolkit extends Process implements Module {
     protected function processUpgradeForm2Markup() {
         $out = '';
         if(count($this->upgradedModuleClassNames)>0) {
-            $out .= "<p><strong>The following modules were successfullly upgraded:</strong></p><p>";
+            $out .= "<p><strong>The following modules were successfully upgraded:</strong></p><p>";
             foreach(array_unique($this->upgradedModuleClassNames) as $moduleClassName) {
                 $out .= '<a href="'.$this->wire('config')->urls->admin.'module/edit?name='.$moduleClassName.'">' . $moduleClassName .'</a><br />';
             }
-            $out .= "<p>NB You may need to refresh your modules page to see the updated versions.</p>";
+            $out .= "</p><p>NB You may need to refresh your modules page to see the updated versions.</p>";
+        }
+        else {
+            $out .= "<p><strong>No modules were upgraded.</strong></p>";
+        }
+
+        if(count($this->upgradeFailedModuleClassNames)>0) {
+            $out .= "<p><strong>The following modules were not upgraded:</strong></p><p>";
+            foreach(array_unique($this->upgradeFailedModuleClassNames) as $moduleClassName) {
+                $out .= $moduleClassName .'<br />';
+            }
+            $out .= "</p>";
         }
 
         return $out;
@@ -1188,7 +1431,7 @@ class ProcessModuleToolkit extends Process implements Module {
             $out = '<p>The following backup items were deleted.</p>';
             foreach($this->session->upgradeCleanup as $item) {
                 if($item == 'toggleAll') continue;
-                $out .= pathinfo($item, PATHINFO_BASENAME) . '<br />';
+                $out .= $this->wire('sanitizer')->entities(pathinfo($item, PATHINFO_BASENAME)) . '<br />';
             }
         }
         else {
@@ -1216,7 +1459,7 @@ class ProcessModuleToolkit extends Process implements Module {
      * Create zip archive of attached modules for migration
      *
      */
-    function create_zip($files = array(), $destination = '', $filetype, $overwrite = false) {
+    function create_zip($files, $destination, $filetype, $overwrite = false) {
         //if the zip file already exists and overwrite is false, return false
         //if(file_exists($destination) && !$overwrite) return false;
         $valid_files = array();
@@ -1259,19 +1502,34 @@ class ProcessModuleToolkit extends Process implements Module {
      *
      */
     public function recursiveDelete($dirPath, $deleteParent = true) {
+        $failed = false;
         foreach(new RecursiveIteratorIterator(new RecursiveDirectoryIterator($dirPath, FilesystemIterator::SKIP_DOTS), RecursiveIteratorIterator::CHILD_FIRST) as $path) {
-            if(is_writable($path->getPathname())) {
-                $path->isFile() ? unlink($path->getPathname()) : rmdir($path->getPathname());
-            }
-            else {
-                $this->error("Some files could not be deleted due to insufficient file permissions. Make sure your modules directory and all folders/file inside are writeable.");
-            }
+            $pathname = $path->getPathname();
+            // symlinks are removed, never followed, so the files they point to are not touched
+            $isDir = $path->isDir() && !$path->isLink();
+            if($isDir ? @rmdir($pathname) : @unlink($pathname)) continue;
+            // may be a read-only file or directory (eg git objects), so try again after making it and its parent writeable
+            @chmod(dirname($pathname), 0755);
+            if(!$path->isLink()) @chmod($pathname, $isDir ? 0755 : 0644);
+            if($isDir ? @rmdir($pathname) : @unlink($pathname)) continue;
+            $failed = true;
         }
-        if($deleteParent) rmdir($dirPath);
+        if($failed) {
+            $this->error("Some files could not be deleted due to insufficient file permissions. Make sure your modules directory and all folders/file inside are writeable.");
+        }
+        if($deleteParent) @rmdir($dirPath);
     }
 
 
 
+    /**
+     * Download and install (or upgrade) a module
+     *
+     * @param string $name Module class name or URL to a zip file
+     * @param bool $upgrade
+     * @return bool True if the module was downloaded, false if not
+     *
+     */
     public function downloadAndInstall($name, $upgrade = false) {
 
         require_once($this->wire('config')->paths->modules . 'Process/ProcessModule/ProcessModuleInstall.php');
@@ -1284,12 +1542,11 @@ class ProcessModuleToolkit extends Process implements Module {
 
         //URL to zip
         if (strpos($name,'//') !== false && strpos($name,'.zip') !== false) {
-            $install->downloadModule($name);
+            return (bool) $install->downloadModule($name);
         }
         // module class name
         else {
             $name = $this->wire('sanitizer')->name($name);
-            $info = self::getModuleInfo();
             $redirectURL = $upgrade ? "./edit?name=$name" : "./";
             $className = $name;
             $url = trim($this->wire('config')->moduleServiceURL, '/') . "/$className/?apikey=" . $this->wire('sanitizer')->name($this->wire('config')->moduleServiceKey);
@@ -1315,11 +1572,17 @@ class ProcessModuleToolkit extends Process implements Module {
                     $installable = false;
                     $this->installFailedModuleClassNames[] = $className;
                 }
-                if(!$installable) return;
+                if(!$installable) return false;
 
                 $installed = $this->wire('modules')->isInstalled($className) ? $this->wire('modules')->getModuleInfoVerbose($className) : null;
-                $installedVersion = $this->wire('modules')->formatVersion($installed['version']);
+                $installedVersion = $installed ? $this->wire('modules')->formatVersion($installed['version']) : '0';
                 if(version_compare($installedVersion, $data['module_version']) < 0) {
+
+                    if(empty($data['download_url'])) {
+                        $this->error(sprintf($this->_('%s has no download URL in the modules directory (eg commercial modules), so it needs to be downloaded manually.'), $className));
+                        $this->installFailedModuleClassNames[] = $className;
+                        return false;
+                    }
 
                     $destinationDir = $this->wire('config')->paths->siteModules . $className . '/';
                     $completedDir = $install->downloadModule($data['download_url'], $destinationDir);
@@ -1329,11 +1592,11 @@ class ProcessModuleToolkit extends Process implements Module {
 
                     if($completedDir) {
                         $this->installedModuleClassNames[] = $className;
-                        return;
+                        return true;
                     }
                     else {
                         $this->installFailedModuleClassNames[] = $className;
-                        return;
+                        return false;
                     }
 
                 }
@@ -1344,6 +1607,8 @@ class ProcessModuleToolkit extends Process implements Module {
             }
 
         }
+
+        return false;
 
     }
 
@@ -1361,7 +1626,7 @@ class ProcessModuleToolkit extends Process implements Module {
 
 
 
-    // exact copy of the getModuleVersions() method from ProcessWireUpgradeCheck module
+    // copy of the getModuleVersions() method from ProcessWireUpgradeCheck module, with the addition of the "manual" and "url" items
     /**
      * Cached module versions data
      *
@@ -1413,29 +1678,37 @@ class ProcessModuleToolkit extends Process implements Module {
         }
 
         if(!count($names)) return array();
-        $url .= implode(',', $names);
 
         $data = $this->getModuleVersionsData;
         if(empty($data)) {
             // if not cached
+            // the web service returns a maximum of 100 modules per request, so request them in batches
             $http = new WireHttp();
-            $data = $http->getJSON($url);
-            $this->getModuleVersionsData = $data;
-
-            if(!is_array($data)) {
-                $error = $http->getError();
-                if(!$error) $error = $this->_('Error retrieving modules directory data');
-                $this->error($error . " (" . $this->className() . ")");
-                return array();
+            $items = array();
+            foreach(array_chunk($names, 100) as $chunk) {
+                $result = $http->getJSON($url . implode(',', $chunk));
+                if(!is_array($result)) {
+                    $error = $http->getError();
+                    if(!$error) $error = $this->_('Error retrieving modules directory data');
+                    $this->error($error . " (" . $this->className() . ")");
+                    return array();
+                }
+                if(!empty($result['items']) && is_array($result['items'])) $items = array_merge($items, $result['items']);
             }
+            $data = array('items' => $items);
+            $this->getModuleVersionsData = $data;
         }
 
         foreach($data['items'] as $item) {
             $name = $item['class_name'];
+            if(!isset($versions[$name])) continue; // not one of the modules we asked about
             $versions[$name]['remote'] = $item['module_version'];
             $new = version_compare($versions[$name]['remote'], $versions[$name]['local']);
             $versions[$name]['new'] = $new;
-                    if($new <= 0) {
+            // modules without a download URL (eg commercial modules) can't be upgraded automatically
+            $versions[$name]['manual'] = array_key_exists('download_url', $item) && empty($item['download_url']);
+            $versions[$name]['url'] = !empty($item['project_url']) ? $item['project_url'] : '';
+            if($new <= 0) {
                 // local is up-to-date or newer than remote
                 if($onlyNew) unset($versions[$name]);
             } else {
@@ -1461,18 +1734,25 @@ class ProcessModuleToolkit extends Process implements Module {
 
     public function createBackup() {
 
-        $backupDir = $this->wire('config')->paths->assets.'moduletoolkitbackups/'.date('Y-m-d_H-i-s');
+        $backupDir = self::getBackupsPath() . date('Y-m-d_H-i-s');
 
-        if (!file_exists($this->wire('config')->paths->assets.'moduletoolkitbackups/')) mkdir($this->wire('config')->paths->assets.'moduletoolkitbackups/');
-        if (!file_exists($backupDir)) mkdir($backupDir);
+        if(!is_dir($backupDir)) wireMkdir($backupDir, true);
+        if(!is_dir($backupDir)) {
+            throw new WireException("Unable to create the backup directory ($backupDir), so nothing was changed.");
+        }
 
         $backup = new WireDatabaseBackup($backupDir.'/');
         $backup->setDatabase($this->database);
         $backup->setDatabaseConfig($this->wire('config'));
 
         $file = $backup->backup(array('filename' => 'moduletoolkitbackup.sql'));
+        if(!$file || !file_exists($backupDir . '/moduletoolkitbackup.sql')) {
+            throw new WireException("Unable to backup the database, so nothing was changed.");
+        }
 
-        wireCopy($this->wire('config')->paths->siteModules, $backupDir . '/', true);
+        if(!wireCopy($this->wire('config')->paths->siteModules, $backupDir . '/', true)) {
+            throw new WireException("Unable to backup the modules directory, so nothing was changed.");
+        }
     }
 
 

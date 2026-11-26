@@ -10,10 +10,10 @@ Allows automated batch migration, installation, and updating of modules.
 * It copies the module files, as well as the config settings, so you can use it to migrate modules that are not available in the PW modules directory, or on Github.
 * Full restore feature in case something goes wrong / you change your mind.
 
-##Usage
+## Usage
 Go to the Setup Page > Module Toolkit and follow the prompts.
 
-##Support
+## Support
 https://processwire.com/talk/topic/8410-module-toolkit/
 
 
